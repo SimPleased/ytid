@@ -1,0 +1,23 @@
+[package]
+name = "ytid"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tokio = { version = "1.0", features = ["full"] }
+reqwest = { version = "0.11", features = ["json"] }
+rusqlite = { version = "0.29.0", features = ["bundled", "bundled-full"] }
+serde_json = "1.0"
+regex = "1.0"
+rustc-hash = "1.1.0"
+crossterm = "0.26.1"
+ratatui = "0.20.1"
+chrono = "0.4.41"
+rand = "0.9.1"
+clap = { version = "4.4", features = ["derive"] }
+humantime = "2.1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
