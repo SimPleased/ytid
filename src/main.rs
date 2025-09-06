@@ -204,6 +204,31 @@ impl LogFilter {
     }
 }
 
+static BACKOFF_STEPS: &[u64] = &[1, 2, 3, 5, 8, 12, 16, 20, 25, 30];
+
+#[derive(Clone)]
+struct Backoff {
+    idx: usize,
+}
+
+impl Backoff {
+    fn new() -> Self {
+        Backoff { idx: 0 }
+    }
+
+    fn reset(&mut self) {
+        self.idx = 0;
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let secs = BACKOFF_STEPS[self.idx.min(BACKOFF_STEPS.len().saturating_sub(1))];
+        if self.idx + 1 < BACKOFF_STEPS.len() {
+            self.idx += 1;
+        }
+        Duration::from_secs(secs)
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Parse command line arguments
@@ -662,6 +687,9 @@ async fn worker_thread(worker_id: usize, state: Arc<SharedState>) {
     // Initialize the worker, passing the regex
     let (mut client, mut current_proxy, mut current_video_id) = initialize_worker(worker_id, &state, &re).await;
 
+    // Backoff state for retrying on errors
+    let mut backoff = Backoff::new();
+
     loop {
         // Check for shutdown signal
         if let Ok(_) = shutdown_rx.try_recv() {
@@ -687,6 +715,8 @@ async fn worker_thread(worker_id: usize, state: Arc<SharedState>) {
                 
             // Reinitialize the worker completely, passing the regex
             (client, current_proxy, current_video_id) = initialize_worker(worker_id, &state, &re).await;
+            // Reset backoff after reinitialization
+            backoff.reset();
             
             // Reset metrics
             last_count_time = Instant::now();
@@ -708,6 +738,7 @@ async fn worker_thread(worker_id: usize, state: Arc<SharedState>) {
                 process_ids(&state, ids.clone(), worker_id).await;
                 fetched_ids.extend(ids.clone());
                 retries = 0;
+                backoff.reset();
                 continuation
             },
             Err(e) => {
@@ -723,6 +754,7 @@ async fn worker_thread(worker_id: usize, state: Arc<SharedState>) {
                     // Reinitialize the worker completely, passing the regex
                     (client, current_proxy, current_video_id) = initialize_worker(worker_id, &state, &re).await;
                     retries = 0;
+                    backoff.reset();
                     
                     // Reset metrics
                     last_count_time = Instant::now();
@@ -735,7 +767,9 @@ async fn worker_thread(worker_id: usize, state: Arc<SharedState>) {
                     continue;
                 }
                 
-                tokio::time::sleep(Duration::from_secs(2_u64.pow(retries as u32))).await;
+                let sleep_for = backoff.next_delay();
+                log(&state, LogType::Warning, format!("Worker {} backing off for {}s after error (retry #{})", worker_id + 1, sleep_for.as_secs(), retries), Some(worker_id)).await;
+                tokio::time::sleep(sleep_for).await;
                 current_video_id = get_next_video_id(&state).await;
                 continue;
             }
@@ -758,13 +792,16 @@ async fn worker_thread(worker_id: usize, state: Arc<SharedState>) {
                         break;
                     }
                     retries = 0;
+                    backoff.reset();
                     tokio::time::sleep(Duration::from_millis(REQUEST_DELAY_MS)).await;
                 },
                 Err(e) => {
                     let error_msg = format!("Error fetching continuation: {}", e);
                     log(&state, LogType::Error, error_msg, Some(worker_id)).await;
                     retries += 1;
-                    tokio::time::sleep(Duration::from_secs(2_u64.pow(retries as u32))).await;
+                    let sleep_for = backoff.next_delay();
+                    log(&state, LogType::Warning, format!("Worker {} backing off for {}s after continuation error (retry #{})", worker_id + 1, sleep_for.as_secs(), retries), Some(worker_id)).await;
+                    tokio::time::sleep(sleep_for).await;
                     if retries >= RETRY_LIMIT {
                         break;
                     }
@@ -933,23 +970,90 @@ async fn fetch_continuation(client: &Client, token: &str) -> Result<(Vec<String>
                 next_continuation_token = continuation_from_items;
             }
         }
+        // Some responses use reloadContinuationItemsCommand instead of appendContinuationItemsAction
+        if let Some(items) = endpoint["reloadContinuationItemsCommand"]["continuationItems"].as_array() {
+            let (mut new_ids, continuation_from_items) = process_items(items);
+            ids.append(&mut new_ids);
+            if continuation_from_items.is_some() {
+                next_continuation_token = continuation_from_items;
+            }
+        }
+    }
+    // Some responses use onResponseReceivedActions instead of onResponseReceivedEndpoints
+    for action in data["onResponseReceivedActions"].as_array().unwrap_or(&empty_vec) {
+        if let Some(items) = action["appendContinuationItemsAction"]["continuationItems"].as_array() {
+            let (mut new_ids, continuation_from_items) = process_items(items);
+            ids.append(&mut new_ids);
+            if continuation_from_items.is_some() {
+                next_continuation_token = continuation_from_items;
+            }
+        }
+        if let Some(items) = action["reloadContinuationItemsCommand"]["continuationItems"].as_array() {
+            let (mut new_ids, continuation_from_items) = process_items(items);
+            ids.append(&mut new_ids);
+            if continuation_from_items.is_some() {
+                next_continuation_token = continuation_from_items;
+            }
+        }
     }
     ids.dedup();
     Ok((ids, next_continuation_token))
 }
 
 fn process_items(items: &[Value]) -> (Vec<String>, Option<String>) {
-    let mut ids = Vec::new();
-    let mut continuation = None;
+    fn collect_from_value(v: &Value, ids: &mut Vec<String>, continuation: &mut Option<String>) {
+        // Continuation tokens in common shapes
+        if continuation.is_none() {
+            if let Some(token) = v.pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token").and_then(|x| x.as_str()) {
+                *continuation = Some(token.to_string());
+            } else if let Some(token) = v.pointer("/continuationItemRenderer/continuationEndpoint/nextContinuationData/continuation").and_then(|x| x.as_str()) {
+                *continuation = Some(token.to_string());
+            }
+        }
 
-    for item in items {
-        if let Some(vid) = item["compactVideoRenderer"]["videoId"].as_str() {
+        // Collect video IDs from known locations
+        if let Some(vid) = v.pointer("/lockupViewModel/contentId").and_then(|x| x.as_str()) {
             ids.push(vid.to_string());
-        } else if let Some(token) = item["continuationItemRenderer"]["continuationEndpoint"]["continuationCommand"]["token"].as_str() {
-            continuation = Some(token.to_string());
+        }
+        if let Some(vid) = v.pointer("/compactVideoRenderer/videoId").and_then(|x| x.as_str()) {
+            ids.push(vid.to_string());
+        }
+        if let Some(vid) = v.pointer("/richItemRenderer/content/videoRenderer/videoId").and_then(|x| x.as_str()) {
+            ids.push(vid.to_string());
+        }
+        if let Some(vid) = v.pointer("/videoRenderer/videoId").and_then(|x| x.as_str()) {
+            ids.push(vid.to_string());
+        }
+        if let Some(vid) = v.pointer("/playlistVideoRenderer/videoId").and_then(|x| x.as_str()) {
+            ids.push(vid.to_string());
+        }
+        if let Some(vid) = v.pointer("/gridVideoRenderer/videoId").and_then(|x| x.as_str()) {
+            ids.push(vid.to_string());
+        }
+        if let Some(vid) = v.pointer("/reelItemRenderer/videoId").and_then(|x| x.as_str()) {
+            ids.push(vid.to_string());
+        }
+
+        match v {
+            Value::Array(arr) => {
+                for child in arr {
+                    collect_from_value(child, ids, continuation);
+                }
+            }
+            Value::Object(map) => {
+                for child in map.values() {
+                    collect_from_value(child, ids, continuation);
+                }
+            }
+            _ => {}
         }
     }
 
+    let mut ids = Vec::new();
+    let mut continuation: Option<String> = None;
+    for item in items {
+        collect_from_value(item, &mut ids, &mut continuation);
+    }
     (ids, continuation)
 }
 
